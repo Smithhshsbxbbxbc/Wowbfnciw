@@ -1,0 +1,78 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # AGP 8.5.2 требует Gradle 8.7+, gradlew в проекте нет — ставим сами
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      # Распаковываем zip(ы) из репозитория (заливаешь zip как есть, не распаковывая)
+      - name: Unpack project zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/proj"
+          mapfile -t ZIPS < <(find . -maxdepth 3 -name '*.zip' -not -path './.git/*' -not -path './.github/*')
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "zip в репозитории не найден — используем файлы проекта как есть"
+          else
+            for z in "${ZIPS[@]}"; do
+              echo "Распаковка: $z"
+              unzip -q -o "$z" -d "$RUNNER_TEMP/proj"
+            done
+          fi
+
+      # Ищем папку с settings.gradle.kts: сначала в распакованном zip, потом в самом репозитории
+      - name: Find project directory
+        id: find
+        run: |
+          FILE=$(find "$RUNNER_TEMP/proj" -maxdepth 3 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$FILE" ]; then
+            FILE=$(find . -maxdepth 3 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          fi
+          if [ -z "$FILE" ]; then
+            echo "::error::settings.gradle.kts не найден. Залей zip проекта в корень репозитория."
+            ls -la
+            exit 1
+          fi
+          DIR=$(cd "$(dirname "$FILE")" && pwd)
+          echo "Проект найден в: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build debug APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --no-daemon --console=plain -q 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Если сборка упала — коротко показываем только ошибки (их и присылай)
+      - name: Error summary
+        if: failure()
+        run: |
+          echo "=============== ОШИБКИ СБОРКИ ==============="
+          grep -n -E "error:|^e: |FAILURE|What went wrong|Execution failed|Could not|AAPT|error " -A4 "$RUNNER_TEMP/build.log" | cut -c1-300 | head -80 || true
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RageLauncher-debug
+          path: ${{ steps.find.outputs.dir }}/app/build/outputs/apk/debug/*.apk
